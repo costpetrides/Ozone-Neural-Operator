@@ -1,0 +1,7 @@
+cdsapi>=0.7
+numpy
+pandas
+scipy
+xarray
+netCDF4
+pytest

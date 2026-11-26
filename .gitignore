@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.env
+.cdsapirc
+.adsapirc
+data/raw/
+data/processed/
+data/synthetic/
+results/
+*.nc
+*.grib
+*.pt
+.DS_Store

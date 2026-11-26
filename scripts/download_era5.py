@@ -2,7 +2,11 @@
 import argparse
 import calendar
 from pathlib import Path
-import cdsapi
+from cdsapi.api import get_url_key_verify
+from ecmwf.datastores import Client
+import json
+import signal
+import uuid
 import zipfile
 import tempfile
 import shutil
@@ -60,13 +64,55 @@ def normalize(source, target):
             for ds in datasets:
                 ds.close()
 
+COLLECTION = "reanalysis-era5-single-levels"
+
+def save_job(path, request_id, request):
+    temporary = path.with_suffix(".tmp")
+    with temporary.open("w") as stream:
+        json.dump({"id": request_id, "request": request}, stream)
+        stream.flush()
+        import os
+        os.fsync(stream.fileno())
+    temporary.replace(path)
+
+def fetch_month(client, request, jobfile, temporary, adopt=None):
+    if jobfile.exists():
+        job = json.loads(jobfile.read_text())
+        if job["request"] != request:
+            raise ValueError(f"Request changed: {jobfile}")
+        if adopt and adopt != job["id"]:
+            raise ValueError("Different saved request ID")
+        remote = client.get_remote(job["id"])
+        print(f"Resuming {job['id']}", flush=True)
+    elif adopt:
+        remote = client.get_remote(adopt)
+        if remote.collection_id != COLLECTION or remote.request != request:
+            raise ValueError("Existing remote request does not match the requested month/parameters")
+        save_job(jobfile, adopt, request)
+    else:
+        # Defer Ctrl-C until the returned ID is safely recorded.
+        old = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        try:
+            remote = client.submit(COLLECTION, request)
+            save_job(jobfile, remote.request_id, request)
+        finally:
+            signal.signal(signal.SIGINT, old)
+        print(f"Saved request ID: {remote.request_id}", flush=True)
+    print(f"Remote status: {remote.status}", flush=True)
+    if remote.status in {"failed", "rejected", "dismissed"}:
+        raise RuntimeError(f"Remote request ended: {remote.status}; inspect CDS before retrying: {jobfile}")
+    remote.download(str(temporary))
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--year", type=int, required=True)
     p.add_argument("--months", type=int, nargs="+", default=[5,6,7,8,9])
     p.add_argument("--output", type=Path, default=Path("data/raw/era5"))
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--resume-id", type=lambda s: str(uuid.UUID(s)), help="Adopt an existing CDS request; requires exactly one month")
     a = p.parse_args()
+    if a.resume_id and len(a.months) != 1:
+        p.error("--resume-id requires exactly one month")
     if any(m not in range(1,13) for m in a.months):
         p.error("months must be 1 through 12")
     if a.dry_run:
@@ -90,9 +136,11 @@ def main():
             normalize(archive, target)
             continue
         temporary = target.with_suffix(".part")
+        jobfile = target.with_suffix(".request.json")
         if client is None:
-            client = cdsapi.Client()
-        client.retrieve("reanalysis-era5-single-levels", request_for(a.year,m), str(temporary))
+            url, key, verify = get_url_key_verify(None, None, None)
+            client = Client(url=url, key=key, verify=verify, cleanup=False)
+        fetch_month(client, request_for(a.year,m), jobfile, temporary, a.resume_id)
         if zipfile.is_zipfile(temporary):
             temporary.replace(archive)
             normalize(archive, target)
